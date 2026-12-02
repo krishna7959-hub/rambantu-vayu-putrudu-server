@@ -1012,7 +1012,99 @@ app.get("/api/cricket/scorecard/:matchId", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
+/* DATA SPORTS API - CRICKET FIXTURES TEST */
 
+const dataSportsFixturesTestCache = new Map();
+
+app.get("/api/cricket/fixtures/test", async (req, res) => {
+  try {
+    const date = String(req.query.date || "");
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid date required (YYYY-MM-DD)"
+      });
+    }
+
+    const cached = dataSportsFixturesTestCache.get(date);
+
+    if (cached && Date.now() < cached.expiresAt) {
+      return res.json({
+        success: true,
+        cached: true,
+        data: cached.data
+      });
+    }
+
+    const apiKey = process.env.DATASPORTSAPI_API_KEY;
+
+    if (!apiKey) {
+      return res.status(503).json({
+        success: false,
+        message: "Cricket service is not configured"
+      });
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+
+    if (dataSportsDailyUsage.day !== today) {
+      dataSportsDailyUsage = { day: today, calls: 0 };
+    }
+
+    const dailyLimit = Math.min(
+      950,
+      Math.max(1, Number(process.env.DATASPORTSAPI_DAILY_LIMIT) || 90)
+    );
+
+    if (dataSportsDailyUsage.calls >= dailyLimit) {
+      return res.status(429).json({
+        success: false,
+        message: "Daily cricket API request limit reached"
+      });
+    }
+
+    const response = await fetch(
+      `https://api.datasportsapi.com/v2/fixtures?date=${date}&sport=cricket&tz=Asia%2FKolkata`,
+      {
+        method: "GET",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Accept": "application/json"
+        },
+        signal: AbortSignal.timeout(15000)
+      }
+    );
+
+    if (!response.ok) {
+      console.error("DataSportsAPI Fixtures status:", response.status);
+      throw new Error("Fixtures provider unavailable");
+    }
+
+    const result = await response.json();
+
+    dataSportsDailyUsage.calls += 1;
+
+    dataSportsFixturesTestCache.set(date, {
+      data: result,
+      expiresAt: Date.now() + 6 * 60 * 60 * 1000
+    });
+
+    return res.json({
+      success: true,
+      cached: false,
+      data: result
+    });
+
+  } catch (error) {
+    console.error("DataSportsAPI Fixtures test failed");
+
+    return res.status(502).json({
+      success: false,
+      message: "Could not load cricket fixtures"
+    });
+  }
+});
 app.listen(PORT, () => {
 
   console.log(
