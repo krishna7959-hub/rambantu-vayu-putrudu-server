@@ -1012,31 +1012,147 @@ app.get("/api/cricket/scorecard/:matchId", async (req, res) => {
 });
 
 const PORT = process.env.PORT || 3000;
-/* DATA SPORTS API - CRICKET FIXTURES TEST */
 
-const dataSportsFixturesTestCache = new Map();
+/* DATA SPORTS API - CRICKET FIXTURES */
 
-app.get("/api/cricket/fixtures/test", async (req, res) => {
+const dataSportsFixturesCache = new Map();
+const dataSportsFixturesInFlight = new Map();
+const DATA_SPORTS_FIXTURES_CACHE_MS = 30 * 60 * 1000;
+
+function getFixturesIstDate(offset = 0) {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).formatToParts(new Date());
+
+  const values = {};
+  parts.forEach(part => {
+    values[part.type] = part.value;
+  });
+
+  return new Date(Date.UTC(
+    Number(values.year),
+    Number(values.month) - 1,
+    Number(values.day) + offset
+  )).toISOString().slice(0, 10);
+}
+
+async function loadDataSportsFixturesDate(date, apiKey, dailyLimit) {
+  const cached = dataSportsFixturesCache.get(date);
+
+  if (cached && Date.now() < cached.expiresAt) {
+    return { fixtures: cached.fixtures, cached: true };
+  }
+
+  if (dataSportsFixturesInFlight.has(date)) {
+    return dataSportsFixturesInFlight.get(date);
+  }
+
+  const requestPromise = (async () => {
+    const fixtures = [];
+    const seenCursors = new Set();
+    let cursor = null;
+    let pageCount = 0;
+
+    do {
+      pageCount += 1;
+
+      if (pageCount > 100) {
+        throw new Error("Fixtures pagination limit exceeded");
+      }
+
+      let result = null;
+
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const today = new Date().toISOString().slice(0, 10);
+
+        if (dataSportsDailyUsage.day !== today) {
+          dataSportsDailyUsage = { day: today, calls: 0 };
+        }
+
+        if (dataSportsDailyUsage.calls >= dailyLimit) {
+          const error = new Error("Daily cricket API request limit reached");
+          error.code = "DAILY_LIMIT";
+          throw error;
+        }
+
+        const params = new URLSearchParams({
+          date,
+          sport: "cricket",
+          tz: "Asia/Kolkata"
+        });
+
+        if (cursor) params.set("cursor", cursor);
+
+        const response = await fetch(
+          `https://api.datasportsapi.com/v2/fixtures?${params.toString()}`,
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              Accept: "application/json"
+            },
+            signal: AbortSignal.timeout(20000)
+          }
+        );
+
+        if (!response.ok) {
+          console.error("DataSportsAPI Fixtures status:", response.status);
+          throw new Error("Fixtures provider unavailable");
+        }
+
+        result = await response.json();
+        dataSportsDailyUsage.calls += 1;
+
+        if (result?.meta?.complete !== false) break;
+
+        if (attempt === 1) {
+          throw new Error("Fixtures provider returned incomplete league data");
+        }
+      }
+
+      if (!Array.isArray(result?.data)) {
+        throw new Error("Invalid Fixtures response");
+      }
+
+      fixtures.push(...result.data);
+
+      const nextCursor = result?.meta?.nextCursor || null;
+
+      if (result?.meta?.hasNextPage === true && !nextCursor) {
+        throw new Error("Fixtures pagination cursor missing");
+      }
+
+      if (nextCursor && seenCursors.has(nextCursor)) {
+        throw new Error("Repeated Fixtures pagination cursor");
+      }
+
+      if (nextCursor) seenCursors.add(nextCursor);
+      cursor = nextCursor;
+
+    } while (cursor);
+
+    dataSportsFixturesCache.set(date, {
+      fixtures,
+      expiresAt: Date.now() + DATA_SPORTS_FIXTURES_CACHE_MS
+    });
+
+    return { fixtures, cached: false };
+  })();
+
+  dataSportsFixturesInFlight.set(date, requestPromise);
+
   try {
-    const date = String(req.query.date || "");
+    return await requestPromise;
+  } finally {
+    dataSportsFixturesInFlight.delete(date);
+  }
+}
 
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return res.status(400).json({
-        success: false,
-        message: "Valid date required (YYYY-MM-DD)"
-      });
-    }
-
-    const cached = dataSportsFixturesTestCache.get(date);
-
-    if (cached && Date.now() < cached.expiresAt) {
-      return res.json({
-        success: true,
-        cached: true,
-        data: cached.data
-      });
-    }
-
+app.get("/api/cricket/fixtures", async (req, res) => {
+  try {
     const apiKey = process.env.DATASPORTSAPI_API_KEY;
 
     if (!apiKey) {
@@ -1046,58 +1162,71 @@ app.get("/api/cricket/fixtures/test", async (req, res) => {
       });
     }
 
-    const today = new Date().toISOString().slice(0, 10);
-
-    if (dataSportsDailyUsage.day !== today) {
-      dataSportsDailyUsage = { day: today, calls: 0 };
-    }
-
     const dailyLimit = Math.min(
       950,
       Math.max(1, Number(process.env.DATASPORTSAPI_DAILY_LIMIT) || 90)
     );
 
-    if (dataSportsDailyUsage.calls >= dailyLimit) {
-      return res.status(429).json({
-        success: false,
-        message: "Daily cricket API request limit reached"
-      });
-    }
-
-    const response = await fetch(
-      `https://api.datasportsapi.com/v2/fixtures?date=${date}&sport=cricket&tz=Asia%2FKolkata`,
-      {
-        method: "GET",
-        headers: {
-          "Authorization": `Bearer ${apiKey}`,
-          "Accept": "application/json"
-        },
-        signal: AbortSignal.timeout(15000)
-      }
+    const dates = Array.from(
+      { length: 7 },
+      (_, index) => getFixturesIstDate(index)
     );
 
-    if (!response.ok) {
-      console.error("DataSportsAPI Fixtures status:", response.status);
-      throw new Error("Fixtures provider unavailable");
+    const allFixtures = new Map();
+    const failedDates = [];
+    let allCached = true;
+
+    for (const date of dates) {
+      try {
+        const result = await loadDataSportsFixturesDate(
+          date,
+          apiKey,
+          dailyLimit
+        );
+
+        if (!result.cached) allCached = false;
+
+        result.fixtures.forEach(fixture => {
+          if (!fixture || typeof fixture !== "object") return;
+
+          const key = fixture.id != null
+            ? String(fixture.id)
+            : `${fixture.startTime || ""}|${fixture.home?.name || ""}|${fixture.away?.name || ""}`;
+
+          allFixtures.set(key, fixture);
+        });
+
+      } catch (error) {
+        console.error("DataSportsAPI Fixtures date failed:", date, error.message);
+        failedDates.push(date);
+
+        if (error.code === "DAILY_LIMIT") {
+          dates.slice(dates.indexOf(date) + 1).forEach(
+            remainingDate => failedDates.push(remainingDate)
+          );
+          break;
+        }
+      }
     }
 
-    const result = await response.json();
-
-    dataSportsDailyUsage.calls += 1;
-
-    dataSportsFixturesTestCache.set(date, {
-      data: result,
-      expiresAt: Date.now() + 6 * 60 * 60 * 1000
+    const fixtures = Array.from(allFixtures.values()).sort((a, b) => {
+      return new Date(a.startTime || 0) - new Date(b.startTime || 0);
     });
+
+    const partial = failedDates.length > 0;
 
     return res.json({
       success: true,
-      cached: false,
-      data: result
+      cached: allCached,
+      partial,
+      dates,
+      failedDates,
+      count: fixtures.length,
+      data: fixtures
     });
 
   } catch (error) {
-    console.error("DataSportsAPI Fixtures test failed");
+    console.error("DataSportsAPI Fixtures request failed:", error.message);
 
     return res.status(502).json({
       success: false,
@@ -1105,10 +1234,7 @@ app.get("/api/cricket/fixtures/test", async (req, res) => {
     });
   }
 });
+
 app.listen(PORT, () => {
-
-  console.log(
-    `Server running on port ${PORT}`
-  );
-
+  console.log(`Server running on port ${PORT}`);
 });
